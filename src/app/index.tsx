@@ -18,7 +18,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 // TYPES
 // ----------------------------------
 
-type Category = "All" | "Recipes" | "Fitness" | "Travel" | "DIY";
+type Category = "All" | "Recipes" | "Fitness" | "Travel" | "DIY" | "Music" | "Study";
 
 type SavedItem = {
   id: string;
@@ -57,6 +57,18 @@ const categories = [
     emoji: "🛠️",
     title: "DIY & Repairs",
     description: "Learn how things work",
+  },
+  {
+    id: "Music",
+    emoji: "🎸",
+    title: "Music",
+    description: "Learn, play and practise",
+  },
+  {
+    id: "Study",
+    emoji: "📚",
+    title: "Study Material",
+    description: "Learn something new",
   },
 ];
 

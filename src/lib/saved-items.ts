@@ -6,7 +6,9 @@ export type SavedCategory =
   | 'Recipes'
   | 'Fitness'
   | 'Travel'
-  | 'DIY';
+  | 'DIY'
+  | 'Music'
+  | 'Study';
 
 export type SavedReel = {
   id: string;
