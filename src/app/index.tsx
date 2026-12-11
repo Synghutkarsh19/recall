@@ -1,8 +1,10 @@
 
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 
 import {
   Alert,
+  AppState,
+  DeviceEventEmitter,
   Pressable,
   ScrollView,
   StatusBar,
@@ -14,26 +16,32 @@ import {
 
 import { SafeAreaView } from "react-native-safe-area-context";
 
+import {
+  getSavedReels,
+  type SavedCategory,
+  type SavedReel,
+} from "@/lib/saved-items";
+
 // ----------------------------------
 // TYPES
 // ----------------------------------
 
-type Category = "All" | "Recipes" | "Fitness" | "Travel" | "DIY" | "Music" | "Study";
+type Category = "All" | SavedCategory;
 
-type SavedItem = {
-  id: string;
-  title: string;
-  description: string;
-  category: Exclude<Category, "All">;
-  source: string;
+type SavedItem = SavedReel & {
   time: string;
 };
 
 // ----------------------------------
-// SAMPLE DATA
+// CATEGORY DATA
 // ----------------------------------
 
-const categories = [
+const categories: {
+  id: SavedCategory;
+  emoji: string;
+  title: string;
+  description: string;
+}[] = [
   {
     id: "Recipes",
     emoji: "🍳",
@@ -70,42 +78,49 @@ const categories = [
     title: "Study Material",
     description: "Learn something new",
   },
+  {
+    id: "Unsorted",
+    emoji: "📥",
+    title: "Unsorted",
+    description: "Organise these later",
+  },
 ];
 
-const sampleItems: SavedItem[] = [
-  {
-    id: "1",
-    title: "High protein breakfast bowl",
-    description: "A quick and healthy breakfast idea",
-    category: "Recipes",
-    source: "Instagram Reel",
-    time: "Today",
-  },
-  {
-    id: "2",
-    title: "Exercises for better posture",
-    description: "A simple daily mobility routine",
-    category: "Fitness",
-    source: "Instagram Reel",
-    time: "Yesterday",
-  },
-  {
-    id: "3",
-    title: "Hidden places in Vietnam",
-    description: "Beautiful destinations away from crowds",
-    category: "Travel",
-    source: "Instagram Reel",
-    time: "2 days ago",
-  },
-  {
-    id: "4",
-    title: "Fixing a loose cabinet hinge",
-    description: "A simple step-by-step repair guide",
-    category: "DIY",
-    source: "Instagram Reel",
-    time: "3 days ago",
-  },
-];
+// ----------------------------------
+// DATE FORMATTER
+// ----------------------------------
+
+function formatSavedTime(dateString: string): string {
+  const date = new Date(dateString);
+
+  if (Number.isNaN(date.getTime())) {
+    return "Recently";
+  }
+
+  const today = new Date();
+  const yesterday = new Date();
+
+  yesterday.setDate(yesterday.getDate() - 1);
+
+  const isSameDay = (first: Date, second: Date) =>
+    first.getDate() === second.getDate() &&
+    first.getMonth() === second.getMonth() &&
+    first.getFullYear() === second.getFullYear();
+
+  if (isSameDay(date, today)) {
+    return "Today";
+  }
+
+  if (isSameDay(date, yesterday)) {
+    return "Yesterday";
+  }
+
+  return date.toLocaleDateString(undefined, {
+    day: "numeric",
+    month: "short",
+    year: date.getFullYear() !== today.getFullYear() ? "numeric" : undefined,
+  });
+}
 
 // ----------------------------------
 // MAIN SCREEN
@@ -113,29 +128,95 @@ const sampleItems: SavedItem[] = [
 
 export default function HomeScreen() {
   const [search, setSearch] = useState("");
+
   const [selectedCategory, setSelectedCategory] =
     useState<Category>("All");
 
   const [activeTab, setActiveTab] = useState("Home");
 
+  const [savedItems, setSavedItems] = useState<SavedItem[]>([]);
+
+  const [isLoading, setIsLoading] = useState(true);
+
+  // ----------------------------------
+  // LOAD SAVED REELS
+  // ----------------------------------
+
+  const loadSavedItems = useCallback(async () => {
+    try {
+      const reels = await getSavedReels();
+
+      const formattedItems: SavedItem[] = reels.map((reel: SavedReel) => ({
+        ...reel,
+        time: formatSavedTime(reel.createdAt),
+      }));
+
+      setSavedItems(formattedItems);
+    } catch (error) {
+      console.error("Failed to load saved Reels:", error);
+
+      Alert.alert(
+        "Unable to load saved Reels",
+        "Please close and reopen recall to try again."
+      );
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
+
+  // Load when Home mounts and refresh whenever the app becomes active.
+
+  useEffect(() => {
+    loadSavedItems();
+
+    const subscription = AppState.addEventListener(
+      "change",
+      (nextAppState) => {
+        if (nextAppState === "active") {
+          loadSavedItems();
+        }
+      }
+    );
+    const savedReelsSubscription = DeviceEventEmitter.addListener(
+      "recall:saved-reels-updated",
+      loadSavedItems
+    );
+
+    return () => {
+      subscription.remove();
+      savedReelsSubscription.remove();
+    };
+  }, [loadSavedItems]);
+
+  // ----------------------------------
+  // FILTER SAVED REELS
+  // ----------------------------------
+
   const filteredItems = useMemo(() => {
-    return sampleItems.filter((item) => {
+    const searchQuery = search.trim().toLowerCase();
+
+    return savedItems.filter((item) => {
       const matchesCategory =
         selectedCategory === "All" ||
         item.category === selectedCategory;
 
       const matchesSearch =
-        item.title.toLowerCase().includes(search.toLowerCase()) ||
-        item.description.toLowerCase().includes(search.toLowerCase());
+        item.title.toLowerCase().includes(searchQuery) ||
+        item.description.toLowerCase().includes(searchQuery) ||
+        item.url.toLowerCase().includes(searchQuery);
 
       return matchesCategory && matchesSearch;
     });
-  }, [search, selectedCategory]);
+  }, [savedItems, search, selectedCategory]);
+
+  // ----------------------------------
+  // ACTIONS
+  // ----------------------------------
 
   const handleShare = () => {
     Alert.alert(
-      "Coming soon",
-      "You'll be able to share Instagram Reels directly to recall."
+      "Save a Reel",
+      "Open Instagram, find a Reel and use its Share button to send it to recall."
     );
   };
 
@@ -226,9 +307,7 @@ export default function HomeScreen() {
           <View style={styles.sectionHeader}>
             <Text style={styles.sectionTitle}>Explore categories</Text>
 
-            <Pressable
-              onPress={() => setSelectedCategory("All")}
-            >
+            <Pressable onPress={() => setSelectedCategory("All")}>
               <Text style={styles.viewAll}>View all</Text>
             </Pressable>
           </View>
@@ -247,9 +326,7 @@ export default function HomeScreen() {
                   ]}
                   onPress={() => {
                     setSelectedCategory(
-                      isSelected
-                        ? "All"
-                        : (category.id as Category)
+                      isSelected ? "All" : category.id
                     );
                   }}
                 >
@@ -281,14 +358,23 @@ export default function HomeScreen() {
             </Text>
           </View>
 
-          {filteredItems.length > 0 ? (
+          {isLoading ? (
+            <View style={styles.emptyState}>
+              <Text style={styles.emptyTitle}>
+                Loading your library...
+              </Text>
+            </View>
+          ) : filteredItems.length > 0 ? (
             <View style={styles.itemsContainer}>
               {filteredItems.map((item) => (
                 <Pressable
                   key={item.id}
                   style={styles.itemCard}
                   onPress={() =>
-                    Alert.alert(item.title, item.description)
+                    Alert.alert(
+                      item.title,
+                      `${item.description}\n\n${item.url}`
+                    )
                   }
                 >
                   <View style={styles.itemContent}>
@@ -316,11 +402,15 @@ export default function HomeScreen() {
           ) : (
             <View style={styles.emptyState}>
               <Text style={styles.emptyTitle}>
-                Nothing found
+                {savedItems.length === 0
+                  ? "Your library is empty"
+                  : "Nothing found"}
               </Text>
 
               <Text style={styles.emptyDescription}>
-                Try another search or category.
+                {savedItems.length === 0
+                  ? "Share your first Instagram Reel with recall to get started."
+                  : "Try another search or category."}
               </Text>
 
               <Pressable
@@ -645,6 +735,7 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: "#85877F",
     marginTop: 7,
+    textAlign: "center",
   },
 
   clearFilters: {

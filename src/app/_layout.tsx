@@ -1,6 +1,10 @@
 
 import { useEffect, useRef } from 'react';
-import { Alert, useColorScheme } from 'react-native';
+import {
+  Alert,
+  DeviceEventEmitter,
+  useColorScheme,
+} from 'react-native';
 import {
   DarkTheme,
   DefaultTheme,
@@ -62,7 +66,7 @@ export default function TabLayout() {
     const processSharedReel = async () => {
       try {
         await saveReel(receivedUrl);
-
+        DeviceEventEmitter.emit('recall:saved-reels-updated');
         Alert.alert(
           'Reel saved!',
           'Your Instagram Reel has been added to recall. You can organise it later.',
