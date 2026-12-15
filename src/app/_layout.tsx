@@ -1,6 +1,5 @@
 import { useEffect, useRef } from 'react';
 import {
-  Alert,
   DeviceEventEmitter,
   useColorScheme,
 } from 'react-native';
@@ -11,21 +10,33 @@ import {
 } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { useShareIntent } from 'expo-share-intent';
-import { ConvexProvider, useMutation } from 'convex/react';
+import { ConvexAuthProvider } from '@convex-dev/auth/react';
+import { useConvexAuth, useMutation, useQuery } from 'convex/react';
 
 import { AnimatedSplashOverlay } from '@/components/animated-icon';
 import AppTabs from '@/components/app-tabs';
-import { convex } from '@/lib/convex';
+import {
+  RecallAlertProvider,
+  useRecallAlert,
+} from '@/components/recall-alert';
+import { authStorage, convex } from '@/lib/convex';
 import {
   migrateLocalReelsToConvex,
   saveReel,
 } from '@/lib/saved-items';
+import { uploadMediaAssetsToConvexStorage } from '@/lib/video-upload';
 import { api } from '../../convex/_generated/api';
 
 SplashScreen.preventAutoHideAsync();
 
 function AppShellWithConvex() {
   const colorScheme = useColorScheme();
+  const { showAlert } = useRecallAlert();
+  const { isAuthenticated, isLoading: isAuthLoading } = useConvexAuth();
+  const hasLiveSession = useQuery(
+    api.auth.isAuthenticated,
+    isAuthenticated ? {} : 'skip'
+  );
 
   const ensureSeeded = useMutation(api.categories.ensureSeeded);
   const enqueueUrl = useMutation(api.ingestion.enqueueUrl);
@@ -57,6 +68,11 @@ function AppShellWithConvex() {
   }, [resetShareIntent]);
 
   useEffect(() => {
+    if (!isAuthenticated || hasLiveSession !== true) {
+      hasBootstrappedRef.current = false;
+      return;
+    }
+
     if (hasBootstrappedRef.current) {
       return;
     }
@@ -82,20 +98,34 @@ function AppShellWithConvex() {
     };
 
     bootstrap();
-  }, [ensureSeeded, enqueueBatchUrls, importMigratedKnowledge]);
+  }, [
+    isAuthenticated,
+    hasLiveSession,
+    ensureSeeded,
+    enqueueBatchUrls,
+    importMigratedKnowledge,
+  ]);
 
   useEffect(() => {
-    if (!isReady || !hasShareIntent || isProcessingShareRef.current) {
+    if (
+      !isReady ||
+      !hasShareIntent ||
+      isAuthLoading ||
+      isProcessingShareRef.current
+    ) {
       return;
     }
 
     const receivedUrl = shareIntent.webUrl?.trim() || null;
-    const sharedVideo = shareIntent.files?.find((file) =>
-      file.mimeType?.startsWith('video/')
+    const sharedMediaFiles = (shareIntent.files ?? []).filter(
+      (file) =>
+        Boolean(file.path) &&
+        (file.mimeType?.startsWith('video/') ||
+          file.mimeType?.startsWith('image/'))
     );
 
-    if (!receivedUrl && !sharedVideo) {
-      Alert.alert(
+    if (!receivedUrl && sharedMediaFiles.length === 0) {
+      showAlert(
         'Unable to process share',
         'No Reel URL or video file was received. Please try sharing again.',
         [
@@ -103,7 +133,8 @@ function AppShellWithConvex() {
             text: 'OK',
             onPress: () => resetShareIntentRef.current(),
           },
-        ]
+        ],
+        { tone: 'warning' }
       );
       return;
     }
@@ -112,29 +143,60 @@ function AppShellWithConvex() {
 
     const processShare = async () => {
       try {
-        if (sharedVideo?.path) {
-          const uploadUrl = await generateUploadUrl({});
-          const fileResponse = await fetch(sharedVideo.path);
-          const videoBlob = await fileResponse.blob();
-          const uploadResponse = await fetch(uploadUrl, {
-            method: 'POST',
-            headers: {
-              'Content-Type': sharedVideo.mimeType || 'video/mp4',
-            },
-            body: videoBlob,
+        if (!isAuthenticated) {
+          if (receivedUrl) {
+            await saveReel(receivedUrl);
+            DeviceEventEmitter.emit('recall:saved-reels-updated');
+            showAlert(
+              'Sign in to extract',
+              'This Reel URL was saved locally. Sign in to recall to extract it automatically.',
+              [
+                {
+                  text: 'OK',
+                  onPress: () => {
+                    resetShareIntentRef.current();
+                    isProcessingShareRef.current = false;
+                  },
+                },
+              ]
+            );
+          } else {
+            showAlert(
+              'Sign in required',
+              'Please sign in to recall first, then share or upload the video file.',
+              [
+                {
+                  text: 'OK',
+                  onPress: () => {
+                    resetShareIntentRef.current();
+                    isProcessingShareRef.current = false;
+                  },
+                },
+              ],
+              { tone: 'warning' }
+            );
+          }
+          return;
+        }
+
+        if (sharedMediaFiles.length > 0) {
+          const uploadedItems = await uploadMediaAssetsToConvexStorage({
+            assets: sharedMediaFiles.map((file) => ({
+              uri: file.path,
+              mimeType: file.mimeType || 'video/mp4',
+            })),
+            generateUploadUrl: () => generateUploadUrl({}),
           });
 
-          if (!uploadResponse.ok) {
-            throw new Error('Failed to upload shared video to storage.');
-          }
-
-          const { storageId } = (await uploadResponse.json()) as {
-            storageId: string;
-          };
+          const mediaItems = uploadedItems.map((item) => ({
+            storageId: item.storageId as never,
+            mimeType: item.mimeType,
+          }));
 
           await attachUploadedVideo({
-            storageId: storageId as never,
-            mimeType: sharedVideo.mimeType || 'video/mp4',
+            storageId: mediaItems[0].storageId,
+            mimeType: mediaItems[0].mimeType,
+            mediaItems,
           });
 
           resetShareIntentRef.current();
@@ -155,7 +217,7 @@ function AppShellWithConvex() {
             );
             await saveReel(receivedUrl);
             DeviceEventEmitter.emit('recall:saved-reels-updated');
-            Alert.alert(
+            showAlert(
               'Saved offline',
               'Could not reach recall backend right now. Saved locally and will sync when back online.',
               [
@@ -166,13 +228,14 @@ function AppShellWithConvex() {
                     isProcessingShareRef.current = false;
                   },
                 },
-              ]
+              ],
+              { tone: 'warning' }
             );
           }
         }
       } catch (saveError) {
         console.error('Failed to process shared item:', saveError);
-        Alert.alert(
+        showAlert(
           'Could not process share',
           'Something went wrong while queuing this item. Please try again.',
           [
@@ -183,7 +246,8 @@ function AppShellWithConvex() {
                 isProcessingShareRef.current = false;
               },
             },
-          ]
+          ],
+          { tone: 'danger' }
         );
       }
     };
@@ -192,17 +256,20 @@ function AppShellWithConvex() {
   }, [
     isReady,
     hasShareIntent,
+    isAuthLoading,
+    isAuthenticated,
     shareIntent,
     enqueueUrl,
     generateUploadUrl,
     attachUploadedVideo,
+    showAlert,
   ]);
 
   useEffect(() => {
     if (error) {
-      Alert.alert('Share Intent Error', error);
+      showAlert('Share Intent Error', error, undefined, { tone: 'danger' });
     }
-  }, [error]);
+  }, [error, showAlert]);
 
   return (
     <ThemeProvider
@@ -228,12 +295,26 @@ function OfflineFallbackShell() {
 
 export default function TabLayout() {
   if (!convex) {
-    return <OfflineFallbackShell />;
+    return (
+      <RecallAlertProvider>
+        <OfflineFallbackShell />
+      </RecallAlertProvider>
+    );
   }
 
   return (
-    <ConvexProvider client={convex}>
-      <AppShellWithConvex />
-    </ConvexProvider>
+    <RecallAlertProvider>
+      <ConvexAuthProvider
+        client={convex}
+        storage={authStorage}
+        api={{
+          refreshSession: api.auth.refreshSession,
+          signOut: api.auth.signOut,
+          isAuthenticated: api.auth.isAuthenticated,
+        }}
+      >
+        <AppShellWithConvex />
+      </ConvexAuthProvider>
+    </RecallAlertProvider>
   );
 }

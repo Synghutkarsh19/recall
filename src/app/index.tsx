@@ -7,11 +7,10 @@ import React, {
 } from "react";
 
 import {
-  Alert,
+  ActivityIndicator,
   AppState,
   DeviceEventEmitter,
   Linking,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -23,19 +22,32 @@ import {
 } from "react-native";
 
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useMutation, useQuery } from "convex/react";
+import { requireOptionalNativeModule } from "expo-modules-core";
+import { useAuthActions } from "@convex-dev/auth/react";
+import {
+  AuthLoading,
+  Authenticated,
+  Unauthenticated,
+  useMutation,
+  useQuery,
+} from "convex/react";
 
+import { AuthScreen } from "@/components/auth-screen";
 import { IngestionJobsSection } from "@/components/ingestion-jobs-section";
 import {
   KnowledgeDetailModal,
   type KnowledgeItemView,
 } from "@/components/knowledge-detail-modal";
+import { ManageCategoriesModal } from "@/components/manage-categories-modal";
+import { ProfileModal } from "@/components/profile-modal";
+import { useRecallAlert } from "@/components/recall-alert";
 import { convex } from "@/lib/convex";
 import {
   getSavedReels,
   migrateLocalReelsToConvex,
   type SavedReel,
 } from "@/lib/saved-items";
+import { uploadMediaAssetsToConvexStorage } from "@/lib/video-upload";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 
@@ -128,7 +140,10 @@ function formatSavedTime(dateValue: string | number): string {
 // CONNECTED HOME SCREEN
 // ----------------------------------
 
-function HomeScreenWithConvex() {
+function HomeScreenAuthenticated() {
+  const { signOut } = useAuthActions();
+  const { showAlert } = useRecallAlert();
+  const currentUser = useQuery(api.users.loggedInUser);
   const [search, setSearch] = useState("");
   const [selectedCategoryId, setSelectedCategoryId] = useState<
     Id<"categories"> | undefined
@@ -138,9 +153,13 @@ function HomeScreenWithConvex() {
     useState<Id<"knowledgeItems"> | null>(null);
   const [uploadingJobId, setUploadingJobId] =
     useState<Id<"ingestionJobs"> | null>(null);
+  const [isUploadingStandaloneVideo, setIsUploadingStandaloneVideo] =
+    useState(false);
   const [offlineReels, setOfflineReels] = useState<SavedReel[]>([]);
   const [isSyncingOffline, setIsSyncingOffline] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
+  const [showManageCategoriesModal, setShowManageCategoriesModal] =
+    useState(false);
 
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const searchInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
@@ -151,6 +170,84 @@ function HomeScreenWithConvex() {
   const activeJobsQuery = useQuery(api.ingestion.listActiveJobs);
 
   const ensureSeeded = useMutation(api.categories.ensureSeeded);
+  const createCategory = useMutation(api.categories.create);
+  const importFromUsernameAccount = useMutation(
+    api.users.importFromUsernameAccount
+  );
+
+  const updateCustomCategory = useMutation(
+    api.categories.update
+  ).withOptimisticUpdate((localStore, args) => {
+    const currentCategories = localStore.getQuery(api.categories.list, {});
+    if (currentCategories) {
+      localStore.setQuery(
+        api.categories.list,
+        {},
+        currentCategories.map((cat) =>
+          cat._id === args.id
+            ? {
+                ...cat,
+                name: args.name.trim(),
+                emoji: args.emoji.trim() || cat.emoji,
+                description:
+                  args.description.trim() || "Custom knowledge collection",
+                updatedAt: Date.now(),
+              }
+            : cat
+        )
+      );
+    }
+
+    const currentItems = localStore.getQuery(api.knowledge.list, {});
+    if (currentItems) {
+      localStore.setQuery(
+        api.knowledge.list,
+        {},
+        currentItems.map((item) =>
+          item.categoryId === args.id
+            ? {
+                ...item,
+                categoryName: args.name.trim(),
+                categoryEmoji: args.emoji.trim() || item.categoryEmoji,
+              }
+            : item
+        )
+      );
+    }
+  });
+
+  const deleteCustomCategory = useMutation(
+    api.categories.remove
+  ).withOptimisticUpdate((localStore, args) => {
+    const currentCategories = localStore.getQuery(api.categories.list, {});
+    const unsorted = currentCategories?.find((c) => c.slug === "Unsorted");
+    if (currentCategories) {
+      localStore.setQuery(
+        api.categories.list,
+        {},
+        currentCategories.filter((cat) => cat._id !== args.id)
+      );
+    }
+
+    const currentItems = localStore.getQuery(api.knowledge.list, {});
+    if (currentItems && unsorted) {
+      localStore.setQuery(
+        api.knowledge.list,
+        {},
+        currentItems.map((item) =>
+          item.categoryId === args.id
+            ? {
+                ...item,
+                categoryId: unsorted._id,
+                categorySlug: unsorted.slug,
+                categoryName: unsorted.name,
+                categoryEmoji: unsorted.emoji,
+              }
+            : item
+        )
+      );
+    }
+  });
   const retryJob = useMutation(api.ingestion.retryJob).withOptimisticUpdate(
     (localStore, args) => {
       const currentJobs = localStore.getQuery(api.ingestion.listActiveJobs, {});
@@ -254,6 +351,14 @@ function HomeScreenWithConvex() {
     [knowledgeItemsQuery]
   );
 
+  const itemCountsByCategory = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const item of allKnowledgeItems) {
+      counts[item.categoryId] = (counts[item.categoryId] ?? 0) + 1;
+    }
+    return counts;
+  }, [allKnowledgeItems]);
+
   const categoryItems = useMemo(() => {
     if (!selectedCategoryId) {
       return [];
@@ -343,12 +448,26 @@ function HomeScreenWithConvex() {
     categoriesQuery === undefined || knowledgeItemsQuery === undefined;
 
   useEffect(() => {
-    if (categoriesQuery && categoriesQuery.length === 0) {
+    if (
+      currentUser &&
+      categoriesQuery &&
+      categoriesQuery.length === 0
+    ) {
       ensureSeeded({}).catch((err) =>
         console.warn("Failed to seed built-in categories:", err)
       );
     }
-  }, [categoriesQuery, ensureSeeded]);
+  }, [currentUser, categoriesQuery, ensureSeeded]);
+
+  useEffect(() => {
+    if (
+      selectedCategoryId &&
+      categoriesQuery &&
+      !categoriesQuery.some((cat) => cat._id === selectedCategoryId)
+    ) {
+      setSelectedCategoryId(undefined);
+    }
+  }, [categoriesQuery, selectedCategoryId]);
 
   const loadOfflineQueue = useCallback(async () => {
     const items = await getSavedReels();
@@ -385,9 +504,11 @@ function HomeScreenWithConvex() {
       try {
         await Linking.openURL("https://www.instagram.com/reels/");
       } catch {
-        Alert.alert(
+        showAlert(
           "Unable to open Instagram",
-          "Open Instagram, find a Reel and use its Share button to send it to recall."
+          "Open Instagram, find a Reel and use its Share button to send it to recall.",
+          undefined,
+          { tone: "warning" }
         );
       }
     }
@@ -408,14 +529,18 @@ function HomeScreenWithConvex() {
         },
       });
       await loadOfflineQueue();
-      Alert.alert(
+      showAlert(
         "Synced",
-        `Queued ${result.queuedUrls} Reel(s) for extraction and imported ${result.importedKnowledge} item(s).`
+        `Queued ${result.queuedUrls} Reel(s) for extraction and imported ${result.importedKnowledge} item(s).`,
+        undefined,
+        { tone: "success" }
       );
     } catch (error) {
-      Alert.alert(
+      showAlert(
         "Sync failed",
-        error instanceof Error ? error.message : "Could not reach recall backend."
+        error instanceof Error ? error.message : "Could not reach recall backend.",
+        undefined,
+        { tone: "danger" }
       );
     } finally {
       setIsSyncingOffline(false);
@@ -424,64 +549,73 @@ function HomeScreenWithConvex() {
 
   const handleUploadVideo = async (jobId?: Id<"ingestionJobs">) => {
     try {
-      const DocumentPicker = await import("expo-document-picker");
-      const result = await DocumentPicker.getDocumentAsync({
-        type: "video/*",
-        copyToCacheDirectory: true,
-        multiple: false,
-      });
-
-      if (result.canceled || !result.assets?.[0]) {
+      if (
+        Platform.OS !== "web" &&
+        !requireOptionalNativeModule("ExpoDocumentPicker")
+      ) {
+        showAlert(
+          "Development build update needed",
+          "The APK installed on your phone does not include ExpoDocumentPicker yet. Download and install the latest EAS development build APK on your phone, then reload.",
+          undefined,
+          { tone: "warning" }
+        );
         return;
       }
 
-      const asset = result.assets[0];
-      const mimeType = asset.mimeType || "video/mp4";
+      const DocumentPicker = await import("expo-document-picker");
+      const result = await DocumentPicker.getDocumentAsync({
+        type: ["video/*", "image/*"],
+        copyToCacheDirectory: true,
+        multiple: true,
+      });
+
+      if (result.canceled || !result.assets?.length) {
+        return;
+      }
 
       if (jobId) {
         setUploadingJobId(jobId);
+      } else {
+        setIsUploadingStandaloneVideo(true);
       }
 
-      const uploadUrl = await generateUploadUrl({});
-      const bodyPayload =
-        Platform.OS === "web" && asset.file
-          ? asset.file
-          : await (await fetch(asset.uri)).blob();
-
-      const uploadResponse = await fetch(uploadUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": mimeType,
-        },
-        body: bodyPayload,
+      const uploadedItems = await uploadMediaAssetsToConvexStorage({
+        assets: result.assets.map((asset) => ({
+          uri: asset.uri,
+          mimeType: asset.mimeType || "video/mp4",
+          webFile: asset.file,
+        })),
+        generateUploadUrl: () => generateUploadUrl({}),
       });
 
-      if (!uploadResponse.ok) {
-        throw new Error("Video upload failed.");
-      }
-
-      const { storageId } = (await uploadResponse.json()) as {
-        storageId: Id<"_storage">;
-      };
+      const mediaItems = uploadedItems.map((item) => ({
+        storageId: item.storageId as Id<"_storage">,
+        mimeType: item.mimeType,
+      }));
 
       await attachUploadedVideo({
         jobId,
-        storageId,
-        mimeType,
+        storageId: mediaItems[0].storageId,
+        mimeType: mediaItems[0].mimeType,
+        mediaItems,
       });
     } catch (err) {
+      console.error("Video upload failed:", err);
       const message =
         err instanceof Error ? err.message : "Could not upload video.";
       if (message.includes("ExpoDocumentPicker")) {
-        Alert.alert(
+        showAlert(
           "Development build update needed",
-          "Your installed APK does not include ExpoDocumentPicker yet. Build and install a new EAS dev APK first:\nnpx eas-cli@latest build --profile development --platform android"
+          "Your installed APK does not include ExpoDocumentPicker yet. Build and install a new EAS dev APK first:\nnpx eas-cli@latest build --profile development --platform android",
+          undefined,
+          { tone: "warning" }
         );
       } else {
-        Alert.alert("Upload failed", message);
+        showAlert("Upload failed", message, undefined, { tone: "danger" });
       }
     } finally {
       setUploadingJobId(null);
+      setIsUploadingStandaloneVideo(false);
     }
   };
 
@@ -489,15 +623,17 @@ function HomeScreenWithConvex() {
     try {
       await retryJob({ jobId });
     } catch (err) {
-      Alert.alert(
+      showAlert(
         "Retry failed",
-        err instanceof Error ? err.message : "Please try again."
+        err instanceof Error ? err.message : "Please try again.",
+        undefined,
+        { tone: "danger" }
       );
     }
   };
 
   const handleDiscardJob = (jobId: Id<"ingestionJobs">) => {
-    Alert.alert(
+    showAlert(
       "Discard pending item?",
       "This removes the temporary Reel link and any uploaded video for this job.",
       [
@@ -509,14 +645,17 @@ function HomeScreenWithConvex() {
             try {
               await discardJob({ jobId });
             } catch (err) {
-              Alert.alert(
+              showAlert(
                 "Discard failed",
-                err instanceof Error ? err.message : "Please try again."
+                err instanceof Error ? err.message : "Please try again.",
+                undefined,
+                { tone: "danger" }
               );
             }
           },
         },
-      ]
+      ],
+      { tone: "danger" }
     );
   };
 
@@ -588,7 +727,14 @@ function HomeScreenWithConvex() {
             style={styles.profileButton}
             onPress={() => handleTabPress("Profile")}
           >
-            <Text style={styles.profileInitial}>U</Text>
+            <Text style={styles.profileInitial}>
+              {(
+                currentUser?.name?.[0] ||
+                currentUser?.email?.[0] ||
+                currentUser?.username?.[0] ||
+                "U"
+              ).toUpperCase()}
+            </Text>
           </Pressable>
         </View>
 
@@ -723,9 +869,12 @@ function HomeScreenWithConvex() {
                   <Pressable
                     style={styles.uploadFallbackButton}
                     onPress={() => handleUploadVideo()}
+                    disabled={isUploadingStandaloneVideo}
                   >
                     <Text style={styles.uploadFallbackButtonText}>
-                      Upload video
+                      {isUploadingStandaloneVideo
+                        ? "Uploading..."
+                        : "Upload media"}
                     </Text>
                   </Pressable>
                 </View>
@@ -771,11 +920,18 @@ function HomeScreenWithConvex() {
               <View style={styles.sectionHeader}>
                 <Text style={styles.sectionTitle}>Explore categories</Text>
 
-                {selectedCategoryId ? (
-                  <Pressable onPress={() => setSelectedCategoryId(undefined)}>
-                    <Text style={styles.viewAll}>Clear selection</Text>
+                <View style={styles.sectionHeaderActions}>
+                  {selectedCategoryId ? (
+                    <Pressable onPress={() => setSelectedCategoryId(undefined)}>
+                      <Text style={styles.viewAll}>Clear</Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    onPress={() => setShowManageCategoriesModal(true)}
+                  >
+                    <Text style={styles.viewAll}>Manage</Text>
                   </Pressable>
-                ) : null}
+                </View>
               </View>
 
               <View style={styles.categoryGrid}>
@@ -918,37 +1074,34 @@ function HomeScreenWithConvex() {
         }}
       />
 
-      {/* LIBRARY OVERVIEW MODAL */}
-      <Modal
+      {/* MANAGE CUSTOM CATEGORIES MODAL */}
+      <ManageCategoriesModal
+        visible={showManageCategoriesModal}
+        categories={categories}
+        itemCountsByCategory={itemCountsByCategory}
+        onClose={() => setShowManageCategoriesModal(false)}
+        onCreate={async (params) => {
+          await createCategory(params);
+        }}
+        onUpdate={async (params) => {
+          await updateCustomCategory(params);
+        }}
+        onDelete={async (id) => {
+          return await deleteCustomCategory({ id });
+        }}
+      />
+
+      {/* PROFILE & ACCOUNT IMPORT MODAL */}
+      <ProfileModal
         visible={showProfileModal}
-        animationType="fade"
-        transparent
-        onRequestClose={() => setShowProfileModal(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.profileModalCard}>
-            <Text style={styles.profileModalTitle}>recall. library</Text>
-            <Text style={styles.profileModalBody}>
-              Knowledge items saved: {allKnowledgeItems.length}
-              {"\n"}
-              Active extraction jobs: {activeJobs.length}
-              {"\n"}
-              Categories available: {categories.length}
-            </Text>
-            <Text style={styles.profilePrivacyNote}>
-              Original Reel URLs and temporary uploaded videos are discarded
-              automatically as soon as your Knowledge Item is saved and
-              verified.
-            </Text>
-            <Pressable
-              style={styles.profileModalClose}
-              onPress={() => setShowProfileModal(false)}
-            >
-              <Text style={styles.profileModalCloseText}>Done</Text>
-            </Pressable>
-          </View>
-        </View>
-      </Modal>
+        onClose={() => setShowProfileModal(false)}
+        currentUser={currentUser}
+        knowledgeCount={allKnowledgeItems.length}
+        activeJobsCount={activeJobs.length}
+        categoriesCount={categories.length}
+        onSignOut={signOut}
+        onImportFromUsername={importFromUsernameAccount}
+      />
     </SafeAreaView>
   );
 }
@@ -985,11 +1138,35 @@ function HomeScreenOffline() {
   );
 }
 
+function AuthLoadingScreen() {
+  return (
+    <SafeAreaView style={styles.safeArea}>
+      <StatusBar barStyle="dark-content" />
+      <View style={styles.authLoadingContainer}>
+        <Text style={styles.logo}>recall.</Text>
+        <ActivityIndicator size="small" color="#354A34" />
+      </View>
+    </SafeAreaView>
+  );
+}
+
 export default function HomeScreen() {
   if (!convex) {
     return <HomeScreenOffline />;
   }
-  return <HomeScreenWithConvex />;
+  return (
+    <>
+      <AuthLoading>
+        <AuthLoadingScreen />
+      </AuthLoading>
+      <Unauthenticated>
+        <AuthScreen />
+      </Unauthenticated>
+      <Authenticated>
+        <HomeScreenAuthenticated />
+      </Authenticated>
+    </>
+  );
 }
 
 // ----------------------------------
@@ -1258,6 +1435,12 @@ const styles = StyleSheet.create({
     marginBottom: 16,
   },
 
+  sectionHeaderActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 14,
+  },
+
   sectionTitle: {
     fontSize: 19,
     fontWeight: "700",
@@ -1449,58 +1632,11 @@ const styles = StyleSheet.create({
     backgroundColor: "#52664C",
   },
 
-  // PROFILE MODAL
-
-  modalBackdrop: {
+  authLoadingContainer: {
     flex: 1,
-    backgroundColor: "rgba(32, 37, 31, 0.35)",
-    justifyContent: "center",
-    padding: 24,
-  },
-
-  profileModalCard: {
     backgroundColor: "#FAFAF8",
-    borderRadius: 14,
-    padding: 22,
-    gap: 12,
-    maxWidth: 420,
-    width: "100%",
-    alignSelf: "center",
-  },
-
-  profileModalTitle: {
-    fontSize: 22,
-    fontWeight: "800",
-    color: "#20251F",
-    letterSpacing: -0.8,
-  },
-
-  profileModalBody: {
-    fontSize: 14,
-    lineHeight: 22,
-    color: "#30352E",
-  },
-
-  profilePrivacyNote: {
-    fontSize: 12,
-    lineHeight: 18,
-    color: "#687B60",
-    backgroundColor: "#E9EDE5",
-    padding: 12,
-    borderRadius: 10,
-  },
-
-  profileModalClose: {
-    backgroundColor: "#354A34",
-    paddingVertical: 12,
-    borderRadius: 10,
     alignItems: "center",
-    marginTop: 4,
-  },
-
-  profileModalCloseText: {
-    color: "#FFFFFF",
-    fontSize: 14,
-    fontWeight: "600",
+    justifyContent: "center",
+    gap: 16,
   },
 });

@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from "react";
 import {
-  Alert,
   Modal,
   Pressable,
   ScrollView,
@@ -12,6 +11,10 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import type { Doc, Id } from "../../convex/_generated/dataModel";
+import {
+  RecallAlertProvider,
+  useRecallAlert,
+} from "./recall-alert";
 
 export type KnowledgeItemView = {
   _id: Id<"knowledgeItems">;
@@ -56,6 +59,40 @@ export function KnowledgeDetailModal({
   onSaveDetails,
   onDelete,
 }: Props) {
+  if (!item) {
+    return null;
+  }
+
+  return (
+    <Modal
+      visible={Boolean(item)}
+      animationType="slide"
+      presentationStyle="pageSheet"
+      onRequestClose={onClose}
+    >
+      <RecallAlertProvider mode="overlay">
+        <KnowledgeDetailModalContent
+          item={item}
+          categories={categories}
+          formattedDate={formattedDate}
+          onClose={onClose}
+          onSaveDetails={onSaveDetails}
+          onDelete={onDelete}
+        />
+      </RecallAlertProvider>
+    </Modal>
+  );
+}
+
+function KnowledgeDetailModalContent({
+  item,
+  categories,
+  formattedDate,
+  onClose,
+  onSaveDetails,
+  onDelete,
+}: Omit<Props, "item"> & { item: KnowledgeItemView }) {
+  const { showAlert } = useRecallAlert();
   const [isEditing, setIsEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState("");
   const [draftSummary, setDraftSummary] = useState("");
@@ -66,22 +103,21 @@ export function KnowledgeDetailModal({
   const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
-    if (item) {
-      setDraftTitle(item.title);
-      setDraftSummary(item.summary);
-      setDraftTags(item.tags.join(", "));
-      setDraftCategoryId(item.categoryId);
-      setIsEditing(false);
-    }
+    setDraftTitle(item.title);
+    setDraftSummary(item.summary);
+    setDraftTags(item.tags.join(", "));
+    setDraftCategoryId(item.categoryId);
+    setIsEditing(false);
   }, [item]);
-
-  if (!item) {
-    return null;
-  }
 
   const handleSave = async () => {
     if (!draftTitle.trim() || !draftSummary.trim()) {
-      Alert.alert("Missing details", "Title and summary cannot be empty.");
+      showAlert(
+        "Missing details",
+        "Title and summary cannot be empty.",
+        undefined,
+        { tone: "warning" }
+      );
       return;
     }
 
@@ -102,9 +138,11 @@ export function KnowledgeDetailModal({
       });
       setIsEditing(false);
     } catch (error) {
-      Alert.alert(
+      showAlert(
         "Could not save changes",
-        error instanceof Error ? error.message : "Please try again."
+        error instanceof Error ? error.message : "Please try again.",
+        undefined,
+        { tone: "danger" }
       );
     } finally {
       setIsSaving(false);
@@ -112,7 +150,7 @@ export function KnowledgeDetailModal({
   };
 
   const handleDeletePress = () => {
-    Alert.alert(
+    showAlert(
       "Delete knowledge item?",
       `Remove "${item.title}" permanently from your library?`,
       [
@@ -125,25 +163,22 @@ export function KnowledgeDetailModal({
               await onDelete(item._id);
               onClose();
             } catch (error) {
-              Alert.alert(
+              showAlert(
                 "Could not delete",
-                error instanceof Error ? error.message : "Please try again."
+                error instanceof Error ? error.message : "Please try again.",
+                undefined,
+                { tone: "danger" }
               );
             }
           },
         },
-      ]
+      ],
+      { tone: "danger" }
     );
   };
 
   return (
-    <Modal
-      visible={Boolean(item)}
-      animationType="slide"
-      presentationStyle="pageSheet"
-      onRequestClose={onClose}
-    >
-      <SafeAreaView style={styles.safeArea}>
+    <SafeAreaView style={styles.safeArea}>
         <View style={styles.header}>
           <Pressable onPress={onClose} style={styles.headerButton}>
             <Text style={styles.headerButtonText}>Close</Text>
@@ -299,7 +334,6 @@ export function KnowledgeDetailModal({
           </View>
         </ScrollView>
       </SafeAreaView>
-    </Modal>
   );
 }
 

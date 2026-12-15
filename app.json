@@ -7,6 +7,12 @@
     "icon": "./assets/images/icon.png",
     "scheme": "reeltoknowledge",
     "userInterfaceStyle": "automatic",
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/d8cc1136-1316-4d6e-9965-34168287c842"
+    },
     "ios": {
       "icon": "./assets/expo.icon"
     },
@@ -31,12 +37,17 @@
         {
           "androidIntentFilters": [
             "text/*",
-            "video/*"
+            "video/*",
+            "image/*"
+          ],
+          "androidMultiIntentFilters": [
+            "image/*"
           ],
           "iosActivationRules": {
             "NSExtensionActivationSupportsWebURLWithMaxCount": 1,
             "NSExtensionActivationSupportsWebPageWithMaxCount": 1,
-            "NSExtensionActivationSupportsMovieWithMaxCount": 1
+            "NSExtensionActivationSupportsMovieWithMaxCount": 1,
+            "NSExtensionActivationSupportsImageWithMaxCount": 10
           }
         }
       ],

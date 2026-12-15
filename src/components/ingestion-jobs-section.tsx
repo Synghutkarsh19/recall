@@ -19,20 +19,28 @@ type Props = {
   onDiscard: (jobId: Id<"ingestionJobs">) => void;
 };
 
-function formatUrlLabel(url?: string): string {
-  if (!url) {
-    return "Uploaded video";
+function formatJobSourceLabel(job: IngestionJob): string {
+  if (job.sourceUrl) {
+    try {
+      const parsed = new URL(job.sourceUrl);
+      const shortPath =
+        parsed.pathname.length > 26
+          ? `${parsed.pathname.slice(0, 26)}...`
+          : parsed.pathname;
+      return `${parsed.hostname.replace(/^www\./, "")}${shortPath}`;
+    } catch {
+      return "Shared link";
+    }
   }
-  try {
-    const parsed = new URL(url);
-    const shortPath =
-      parsed.pathname.length > 26
-        ? `${parsed.pathname.slice(0, 26)}...`
-        : parsed.pathname;
-    return `${parsed.hostname.replace(/^www\./, "")}${shortPath}`;
-  } catch {
-    return "Shared link";
+
+  const count = job.mediaItems?.length ?? 0;
+  if (count > 1) {
+    return `${count} slides`;
   }
+  if (job.mimeType?.startsWith("image/")) {
+    return "Uploaded slide";
+  }
+  return "Uploaded video";
 }
 
 function getStatusBadge(status: IngestionJob["status"]) {
@@ -69,6 +77,9 @@ export function IngestionJobsSection({
       <View style={styles.list}>
         {jobs.map((job) => {
           const badge = getStatusBadge(job.status);
+          const hasUploadedMedia = Boolean(
+            job.storageId || (job.mediaItems && job.mediaItems.length > 0)
+          );
           const isBusy =
             job.status === "pending" ||
             job.status === "processing" ||
@@ -86,7 +97,7 @@ export function IngestionJobsSection({
                 </View>
 
                 <Text style={styles.sourceLabel} numberOfLines={1}>
-                  {formatUrlLabel(job.sourceUrl)}
+                  {formatJobSourceLabel(job)}
                 </Text>
               </View>
 
@@ -100,7 +111,7 @@ export function IngestionJobsSection({
                 )}
                 <Text style={styles.statusMessage}>
                   {uploadingJobId === job._id
-                    ? "Uploading video to temporary storage..."
+                    ? "Uploading media to temporary storage..."
                     : job.statusMessage || "Waiting to process..."}
                 </Text>
               </View>
@@ -117,11 +128,11 @@ export function IngestionJobsSection({
                     disabled={uploadingJobId === job._id}
                   >
                     <Text style={styles.primaryActionText}>
-                      Upload video
+                      Upload video / slides
                     </Text>
                   </Pressable>
 
-                  {job.sourceUrl ? (
+                  {(job.sourceUrl || hasUploadedMedia) ? (
                     <Pressable
                       style={styles.secondaryAction}
                       onPress={() => onRetry(job._id)}

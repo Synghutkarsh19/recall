@@ -1,3 +1,4 @@
+import { getAuthUserId } from "@convex-dev/auth/server";
 import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
@@ -7,7 +8,8 @@ import {
   mutation,
   query,
 } from "./_generated/server";
-import { ensureBuiltInCategoriesHelper } from "./categories";
+import { requireUserId } from "./authHelpers";
+import { ensureCategoriesExist } from "./categories";
 
 function normalizeSourceUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
@@ -28,6 +30,7 @@ function normalizeSourceUrl(rawUrl: string): string {
 export const generateUploadUrl = mutation({
   args: {},
   handler: async (ctx) => {
+    await requireUserId(ctx);
     return await ctx.storage.generateUploadUrl();
   },
 });
@@ -35,9 +38,14 @@ export const generateUploadUrl = mutation({
 export const listActiveJobs = query({
   args: {},
   handler: async (ctx) => {
+    const userId = await getAuthUserId(ctx);
+    if (userId === null) {
+      return [];
+    }
+
     return await ctx.db
       .query("ingestionJobs")
-      .withIndex("by_created")
+      .withIndex("by_user_created", (q) => q.eq("userId", userId))
       .order("desc")
       .take(50);
   },
@@ -47,14 +55,20 @@ export const enqueueUrl = mutation({
   args: {
     url: v.string(),
   },
-  handler: async (ctx, args): Promise<{ jobId: Id<"ingestionJobs">; deduplicated: boolean }> => {
-    await ensureBuiltInCategoriesHelper(ctx);
+  handler: async (
+    ctx,
+    args
+  ): Promise<{ jobId: Id<"ingestionJobs">; deduplicated: boolean }> => {
+    const userId = await requireUserId(ctx);
+    await ensureCategoriesExist(ctx);
     const sourceUrl = normalizeSourceUrl(args.url);
     const now = Date.now();
 
     const existing = await ctx.db
       .query("ingestionJobs")
-      .withIndex("by_source_url", (q) => q.eq("sourceUrl", sourceUrl))
+      .withIndex("by_user_source_url", (q) =>
+        q.eq("userId", userId).eq("sourceUrl", sourceUrl)
+      )
       .first();
 
     if (existing) {
@@ -78,6 +92,7 @@ export const enqueueUrl = mutation({
     }
 
     const jobId = await ctx.db.insert("ingestionJobs", {
+      userId,
       sourceUrl,
       status: "pending",
       statusMessage: "Queued for extraction",
@@ -99,7 +114,8 @@ export const enqueueBatchUrls = mutation({
     urls: v.array(v.string()),
   },
   handler: async (ctx, args) => {
-    await ensureBuiltInCategoriesHelper(ctx);
+    const userId = await requireUserId(ctx);
+    await ensureCategoriesExist(ctx);
     const now = Date.now();
     let queuedCount = 0;
 
@@ -113,7 +129,9 @@ export const enqueueBatchUrls = mutation({
 
       const existing = await ctx.db
         .query("ingestionJobs")
-        .withIndex("by_source_url", (q) => q.eq("sourceUrl", sourceUrl))
+        .withIndex("by_user_source_url", (q) =>
+          q.eq("userId", userId).eq("sourceUrl", sourceUrl)
+        )
         .first();
 
       if (existing) {
@@ -121,6 +139,7 @@ export const enqueueBatchUrls = mutation({
       }
 
       const jobId = await ctx.db.insert("ingestionJobs", {
+        userId,
         sourceUrl,
         status: "pending",
         statusMessage: "Migrated from local queue",
@@ -139,33 +158,106 @@ export const enqueueBatchUrls = mutation({
   },
 });
 
+const mediaItemValidator = v.object({
+  storageId: v.id("_storage"),
+  mimeType: v.string(),
+});
+
+async function deleteJobStorageFiles(
+  ctx: { storage: { delete: (id: Id<"_storage">) => Promise<void> } },
+  job: {
+    storageId?: Id<"_storage">;
+    mediaItems?: { storageId: Id<"_storage">; mimeType: string }[];
+  }
+) {
+  const idsToDelete = new Set<Id<"_storage">>();
+  if (job.storageId) {
+    idsToDelete.add(job.storageId);
+  }
+  for (const item of job.mediaItems ?? []) {
+    idsToDelete.add(item.storageId);
+  }
+  for (const storageId of idsToDelete) {
+    try {
+      await ctx.storage.delete(storageId);
+    } catch {
+      // Ignore already-deleted storage blobs during cleanup.
+    }
+  }
+}
+
 export const attachUploadedVideo = mutation({
   args: {
-    storageId: v.id("_storage"),
+    storageId: v.optional(v.id("_storage")),
     mimeType: v.optional(v.string()),
+    mediaItems: v.optional(v.array(mediaItemValidator)),
     jobId: v.optional(v.id("ingestionJobs")),
   },
   handler: async (ctx, args): Promise<Id<"ingestionJobs">> => {
-    await ensureBuiltInCategoriesHelper(ctx);
+    const userId = await requireUserId(ctx);
+    await ensureCategoriesExist(ctx);
     const now = Date.now();
-    const mimeType = args.mimeType?.trim() || "video/mp4";
+
+    const normalizedMediaItems =
+      args.mediaItems && args.mediaItems.length > 0
+        ? args.mediaItems.map((item) => ({
+            storageId: item.storageId,
+            mimeType: item.mimeType.trim() || "video/mp4",
+          }))
+        : args.storageId
+          ? [
+              {
+                storageId: args.storageId,
+                mimeType: args.mimeType?.trim() || "video/mp4",
+              },
+            ]
+          : [];
+
+    if (normalizedMediaItems.length === 0) {
+      throw new Error("Please select at least one video or slide image.");
+    }
+
+    const primaryItem = normalizedMediaItems[0];
+    const hasImages = normalizedMediaItems.some((item) =>
+      item.mimeType.startsWith("image/")
+    );
+    const queuedStatusMessage =
+      normalizedMediaItems.length > 1
+        ? `Uploaded ${normalizedMediaItems.length} slides queued for Gemini analysis`
+        : hasImages
+          ? "Uploaded slide image queued for Gemini analysis"
+          : "Uploaded video queued for Gemini analysis";
 
     if (args.jobId) {
       const job = await ctx.db.get(args.jobId);
-      if (!job) {
-        await ctx.storage.delete(args.storageId);
-        throw new Error("Ingestion job no longer exists.");
+      if (!job || job.userId !== userId) {
+        await deleteJobStorageFiles(ctx, { mediaItems: normalizedMediaItems });
+        throw new Error("Ingestion job not found.");
       }
 
-      if (job.storageId && job.storageId !== args.storageId) {
-        await ctx.storage.delete(job.storageId);
+      const incomingIds = new Set(
+        normalizedMediaItems.map((item) => item.storageId)
+      );
+      const previousIds = new Set<Id<"_storage">>([
+        ...(job.storageId ? [job.storageId] : []),
+        ...(job.mediaItems ?? []).map((item) => item.storageId),
+      ]);
+      for (const oldId of previousIds) {
+        if (!incomingIds.has(oldId)) {
+          try {
+            await ctx.storage.delete(oldId);
+          } catch {
+            // Ignore missing old blobs.
+          }
+        }
       }
 
       await ctx.db.patch(args.jobId, {
-        storageId: args.storageId,
-        mimeType,
+        storageId: primaryItem.storageId,
+        mimeType: primaryItem.mimeType,
+        mediaItems: normalizedMediaItems,
         status: "pending",
-        statusMessage: "Uploaded video queued for Gemini analysis",
+        statusMessage: queuedStatusMessage,
         errorMessage: undefined,
         updatedAt: now,
       });
@@ -178,10 +270,12 @@ export const attachUploadedVideo = mutation({
     }
 
     const jobId = await ctx.db.insert("ingestionJobs", {
-      storageId: args.storageId,
-      mimeType,
+      userId,
+      storageId: primaryItem.storageId,
+      mimeType: primaryItem.mimeType,
+      mediaItems: normalizedMediaItems,
       status: "pending",
-      statusMessage: "Uploaded video queued for Gemini analysis",
+      statusMessage: queuedStatusMessage,
       retryCount: 0,
       createdAt: now,
       updatedAt: now,
@@ -198,8 +292,9 @@ export const attachUploadedVideo = mutation({
 export const retryJob = mutation({
   args: { jobId: v.id("ingestionJobs") },
   handler: async (ctx, args) => {
+    const userId = await requireUserId(ctx);
     const job = await ctx.db.get(args.jobId);
-    if (!job) {
+    if (!job || job.userId !== userId) {
       throw new Error("Job not found.");
     }
 
@@ -220,14 +315,13 @@ export const retryJob = mutation({
 export const discardJob = mutation({
   args: { jobId: v.id("ingestionJobs") },
   handler: async (ctx, args) => {
+    const userId = await requireUserId(ctx);
     const job = await ctx.db.get(args.jobId);
-    if (!job) {
+    if (!job || job.userId !== userId) {
       return;
     }
 
-    if (job.storageId) {
-      await ctx.storage.delete(job.storageId);
-    }
+    await deleteJobStorageFiles(ctx, job);
 
     await ctx.db.delete(args.jobId);
   },
@@ -286,9 +380,7 @@ export const completeAndCleanupInternal = internalMutation({
       return;
     }
 
-    if (job.storageId) {
-      await ctx.storage.delete(job.storageId);
-    }
+    await deleteJobStorageFiles(ctx, job);
 
     await ctx.db.delete(args.jobId);
   },

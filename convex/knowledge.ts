@@ -1,3 +1,4 @@
+import { getAuthUserId } from "@convex-dev/auth/server";
 import { v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
 import {
@@ -5,6 +6,7 @@ import {
   mutation,
   query,
 } from "./_generated/server";
+import { canAccessCategory, requireUserId } from "./authHelpers";
 import { ensureBuiltInCategoriesHelper } from "./categories";
 
 const sectionValidator = v.object({
@@ -35,9 +37,16 @@ export const list = query({
     search: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
+    const userId = await getAuthUserId(ctx);
+    if (userId === null) {
+      return [];
+    }
+
     const categories = await ctx.db.query("categories").collect();
     const categoryById = new Map<Id<"categories">, Doc<"categories">>(
-      categories.map((cat) => [cat._id, cat])
+      categories
+        .filter((cat) => canAccessCategory(cat, userId))
+        .map((cat) => [cat._id, cat])
     );
 
     const searchQuery = args.search?.trim() ?? "";
@@ -47,23 +56,27 @@ export const list = query({
       items = await ctx.db
         .query("knowledgeItems")
         .withSearchIndex("search_knowledge", (q) => {
-          const base = q.search("searchableText", searchQuery);
+          const base = q
+            .search("searchableText", searchQuery)
+            .eq("userId", userId);
           return args.categoryId
             ? base.eq("categoryId", args.categoryId)
             : base;
         })
-        .take(100);
+        .take(500);
     } else if (args.categoryId) {
       const catId = args.categoryId;
       items = await ctx.db
         .query("knowledgeItems")
-        .withIndex("by_category_created", (q) => q.eq("categoryId", catId))
+        .withIndex("by_user_category_created", (q) =>
+          q.eq("userId", userId).eq("categoryId", catId)
+        )
         .order("desc")
         .take(500);
     } else {
       items = await ctx.db
         .query("knowledgeItems")
-        .withIndex("by_created")
+        .withIndex("by_user_created", (q) => q.eq("userId", userId))
         .order("desc")
         .take(500);
     }
@@ -92,17 +105,25 @@ export const list = query({
 export const getById = query({
   args: { id: v.id("knowledgeItems") },
   handler: async (ctx, args) => {
+    const userId = await getAuthUserId(ctx);
+    if (userId === null) {
+      return null;
+    }
+
     const item = await ctx.db.get(args.id);
-    if (!item) {
+    if (!item || item.userId !== userId) {
       return null;
     }
 
     const category = await ctx.db.get(item.categoryId);
+    const validCategory =
+      category && canAccessCategory(category, userId) ? category : null;
+
     return {
       ...item,
-      categorySlug: category?.slug ?? "Unsorted",
-      categoryName: category?.name ?? "Unsorted",
-      categoryEmoji: category?.emoji ?? "📥",
+      categorySlug: validCategory?.slug ?? "Unsorted",
+      categoryName: validCategory?.name ?? "Unsorted",
+      categoryEmoji: validCategory?.emoji ?? "📥",
     };
   },
 });
@@ -113,12 +134,13 @@ export const updateCategory = mutation({
     categoryId: v.id("categories"),
   },
   handler: async (ctx, args) => {
+    const userId = await requireUserId(ctx);
     const item = await ctx.db.get(args.id);
-    if (!item) {
+    if (!item || item.userId !== userId) {
       throw new Error("Knowledge item not found.");
     }
     const category = await ctx.db.get(args.categoryId);
-    if (!category) {
+    if (!category || !canAccessCategory(category, userId)) {
       throw new Error("Target category not found.");
     }
 
@@ -139,12 +161,13 @@ export const updateDetails = mutation({
     categoryId: v.id("categories"),
   },
   handler: async (ctx, args) => {
+    const userId = await requireUserId(ctx);
     const item = await ctx.db.get(args.id);
-    if (!item) {
+    if (!item || item.userId !== userId) {
       throw new Error("Knowledge item not found.");
     }
     const category = await ctx.db.get(args.categoryId);
-    if (!category) {
+    if (!category || !canAccessCategory(category, userId)) {
       throw new Error("Target category not found.");
     }
 
@@ -185,8 +208,9 @@ export const updateDetails = mutation({
 export const remove = mutation({
   args: { id: v.id("knowledgeItems") },
   handler: async (ctx, args) => {
+    const userId = await requireUserId(ctx);
     const existing = await ctx.db.get(args.id);
-    if (!existing) {
+    if (!existing || existing.userId !== userId) {
       return;
     }
     await ctx.db.delete(args.id);
@@ -195,6 +219,7 @@ export const remove = mutation({
 
 export const createVerifiedInternal = internalMutation({
   args: {
+    userId: v.optional(v.id("users")),
     title: v.string(),
     summary: v.string(),
     sections: v.array(sectionValidator),
@@ -223,6 +248,7 @@ export const createVerifiedInternal = internalMutation({
     }
 
     const id = await ctx.db.insert("knowledgeItems", {
+      userId: args.userId,
       title: args.title.trim(),
       summary: args.summary.trim(),
       sections: cleanedSections,
@@ -261,9 +287,14 @@ export const importMigratedKnowledge = mutation({
     ),
   },
   handler: async (ctx, args) => {
-    const categories = await ensureBuiltInCategoriesHelper(ctx);
-    const bySlug = new Map(categories.map((c) => [c.slug, c._id]));
-    const fallbackCategoryId = bySlug.get("Unsorted") ?? categories[0]?._id;
+    const userId = await requireUserId(ctx);
+    const allCategories = await ensureBuiltInCategoriesHelper(ctx);
+    const visibleCategories = allCategories.filter((c) =>
+      canAccessCategory(c, userId)
+    );
+    const bySlug = new Map(visibleCategories.map((c) => [c.slug, c._id]));
+    const fallbackCategoryId =
+      bySlug.get("Unsorted") ?? visibleCategories[0]?._id;
     if (!fallbackCategoryId) {
       throw new Error("Categories not initialized.");
     }
@@ -281,6 +312,7 @@ export const importMigratedKnowledge = mutation({
       const summary = item.description.trim() || title;
       const now = Date.now();
       const id = await ctx.db.insert("knowledgeItems", {
+        userId,
         title,
         summary,
         sections,

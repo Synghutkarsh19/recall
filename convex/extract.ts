@@ -3,8 +3,8 @@
 import {
   FileState,
   GoogleGenAI,
+  type Part,
   Type,
-  createPartFromUri,
   createUserContent,
 } from "@google/genai";
 import { v } from "convex/values";
@@ -26,6 +26,218 @@ type ExtractionPayload = {
 };
 
 const DEFAULT_MODEL = "gemini-3.8-flash";
+const FALLBACK_MODELS = ["gemini-3.5-flash-lite"];
+const MAX_AUTO_RETRIES = 2;
+const AUTO_RETRY_DELAY_MS = 25_000;
+
+const EXCLUDED_MODEL_KEYWORDS = [
+  "embedding",
+  "imagen",
+  "veo",
+  "-tts",
+  "tts-",
+  "native-audio",
+  "audio",
+  "-image",
+  "image-generation",
+  "robotics",
+  "computer-use",
+  "deep-research",
+  "aqa",
+  "bisect",
+  "customtools",
+  "live",
+];
+
+function isModelUnavailableError(error: unknown): boolean {
+  const message =
+    error instanceof Error ? error.message : String(error ?? "");
+  const lower = message.toLowerCase();
+  return (
+    message.includes("404") ||
+    message.includes("NOT_FOUND") ||
+    lower.includes("no longer available") ||
+    lower.includes("is not found") ||
+    lower.includes("not supported for generatecontent") ||
+    lower.includes("deprecated")
+  );
+}
+
+function isTransientGeminiError(error: unknown): boolean {
+  const message =
+    error instanceof Error ? error.message : String(error ?? "");
+  const lower = message.toLowerCase();
+  return (
+    message.includes("503") ||
+    message.includes("429") ||
+    message.includes("500") ||
+    message.includes("UNAVAILABLE") ||
+    message.includes("RESOURCE_EXHAUSTED") ||
+    lower.includes("high demand") ||
+    lower.includes("overloaded") ||
+    lower.includes("rate limit") ||
+    lower.includes("quota") ||
+    lower.includes("timed out")
+  );
+}
+
+function isRetryableWithAnotherModel(error: unknown): boolean {
+  return isModelUnavailableError(error) || isTransientGeminiError(error);
+}
+
+function scoreGeminiModel(modelId: string): number {
+  const lower = modelId.toLowerCase();
+  const versionMatch = lower.match(/gemini-(\d+(?:\.\d+)?)/);
+  const version = versionMatch ? Number.parseFloat(versionMatch[1]) : 1;
+
+  let tierScore = 500;
+  if (lower.includes("flash") && !lower.includes("lite")) {
+    tierScore = 3000;
+  } else if (lower.includes("lite")) {
+    tierScore = 2000;
+  } else if (lower.includes("pro")) {
+    tierScore = 1000;
+  }
+
+  let stabilityPenalty = 0;
+  if (lower.includes("-exp") || lower.includes("experimental")) {
+    stabilityPenalty = 50;
+  } else if (lower.includes("-preview")) {
+    stabilityPenalty = 10;
+  }
+
+  return tierScore + Math.round(version * 100) - stabilityPenalty;
+}
+
+async function discoverAvailableGeminiModels(
+  ai: GoogleGenAI
+): Promise<string[]> {
+  try {
+    const pager = await ai.models.list({ config: { pageSize: 100 } });
+    const discovered: string[] = [];
+
+    for await (const model of pager) {
+      const id = (model.name ?? "").replace(/^models\//, "").trim();
+      const lower = id.toLowerCase();
+      if (!lower.startsWith("gemini-")) {
+        continue;
+      }
+      if (
+        Array.isArray(model.supportedActions) &&
+        !model.supportedActions.includes("generateContent")
+      ) {
+        continue;
+      }
+      if (EXCLUDED_MODEL_KEYWORDS.some((kw) => lower.includes(kw))) {
+        continue;
+      }
+      discovered.push(id);
+    }
+
+    return Array.from(new Set(discovered)).sort(
+      (a, b) => scoreGeminiModel(b) - scoreGeminiModel(a)
+    );
+  } catch (listError) {
+    console.warn("Could not dynamically list Gemini models:", listError);
+    return [];
+  }
+}
+
+function formatExtractionError(error: unknown): string {
+  const raw =
+    error instanceof Error
+      ? error.message
+      : "Unexpected error during knowledge extraction.";
+
+  try {
+    const parsed = JSON.parse(raw) as {
+      error?: { code?: number; message?: string; status?: string };
+    };
+    if (parsed?.error) {
+      if (
+        parsed.error.code === 503 ||
+        parsed.error.status === "UNAVAILABLE"
+      ) {
+        return "Gemini is temporarily experiencing high demand across models. Tap Retry to try again.";
+      }
+      if (
+        parsed.error.code === 429 ||
+        parsed.error.status === "RESOURCE_EXHAUSTED"
+      ) {
+        return "Gemini rate limit reached temporarily across models. Wait a moment and tap Retry.";
+      }
+      if (parsed.error.message) {
+        return parsed.error.message;
+      }
+    }
+  } catch {
+    // Not raw JSON; return readable error string below.
+  }
+
+  return raw;
+}
+
+async function generateStructuredExtraction(
+  ai: GoogleGenAI,
+  primaryModel: string,
+  contents: Parameters<GoogleGenAI["models"]["generateContent"]>[0]["contents"]
+): Promise<string | undefined> {
+  const tried = new Set<string>();
+  let lastError: unknown;
+
+  const tryCandidateList = async (
+    candidates: string[]
+  ): Promise<string | undefined> => {
+    for (const candidateModel of candidates) {
+      if (!candidateModel || tried.has(candidateModel)) {
+        continue;
+      }
+      tried.add(candidateModel);
+
+      try {
+        const response = await ai.models.generateContent({
+          model: candidateModel,
+          contents,
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: EXTRACTION_RESPONSE_SCHEMA,
+          },
+        });
+        return response.text;
+      } catch (err) {
+        lastError = err;
+        if (!isRetryableWithAnotherModel(err)) {
+          throw err;
+        }
+        console.warn(
+          `Gemini model "${candidateModel}" failed (${err instanceof Error ? err.message : String(err)}); falling back to next available model.`
+        );
+      }
+    }
+    return undefined;
+  };
+
+  // Phase 1: Try configured preferred + fast fallback models (zero extra list call on happy path).
+  const initialModels = Array.from(new Set([primaryModel, ...FALLBACK_MODELS]));
+  const initialResult = await tryCandidateList(initialModels);
+  if (initialResult !== undefined) {
+    return initialResult;
+  }
+
+  // Phase 2: Dynamically discover all currently active Gemini models for this API key and cascade.
+  const liveModels = (await discoverAvailableGeminiModels(ai))
+    .filter((id) => !tried.has(id))
+    .slice(0, 6);
+
+  if (liveModels.length > 0) {
+    const liveResult = await tryCandidateList(liveModels);
+    if (liveResult !== undefined) {
+      return liveResult;
+    }
+  }
+
+  throw lastError ?? new Error("All available Gemini models failed to extract content.");
+}
 
 const EXTRACTION_RESPONSE_SCHEMA = {
   type: Type.OBJECT,
@@ -228,22 +440,31 @@ async function fetchPermittedUrlMetadata(sourceUrl: string): Promise<{
 
 function buildExtractionPrompt(
   categories: Doc<"categories">[],
-  sourceKind: "video" | "metadata"
+  sourceKind: "video" | "slides" | "metadata"
 ): string {
   const categoryList = categories
     .map((c) => `- "${c.slug}": ${c.name} (${c.description})`)
     .join("\n");
 
+  const inputDescription =
+    sourceKind === "video"
+      ? "video (spoken audio, every slide/scene transition, on-screen text, screenshots/thumbnails, and visual demonstrations)"
+      : sourceKind === "slides"
+        ? "slide images (all uploaded slides/screenshots in sequential order from Slide 1 through the final slide)"
+        : "accessible caption/metadata text";
+
   return [
     "You are recall's knowledge extraction engine.",
-    `Analyze the provided ${sourceKind === "video" ? "video (spoken audio, on-screen text, and visual demonstrations)" : "accessible caption/metadata text"} and convert ONLY genuinely useful, factual, actionable knowledge into a clean permanent Knowledge Item.`,
+    `Analyze the provided ${inputDescription} and convert genuinely useful, factual, actionable knowledge—including curated resource lists and multi-slide decks—into a clean permanent Knowledge Item.`,
     "",
     "Strict rules:",
-    "1. NEVER invent, guess, or pad missing steps, ingredients, timings, or facts.",
-    "2. If there is not enough concrete, actionable material to create a useful reference note (e.g. a generic promo, vague clip, login prompt, or empty caption), set isExtractableKnowledge to false and explain why in rejectionReason.",
-    "3. Write permanent reference notes: do NOT mention 'Instagram', 'Reel', 'this video', or include any URLs or creator handles unless factually essential to the subject matter.",
-    "4. Organize sections logically for the topic (e.g., Ingredients + Preparation + Tips; Exercises + Form Cues; Itinerary + Budget + Best Season; Tools + Steps; Chords + Practice Drills; Key Concepts + Examples).",
-    "5. Choose the single best matching categorySlug from this list:",
+    "1. NEVER invent, guess, or pad missing steps, ingredients, timings, titles, or facts.",
+    "2. Extract ALL slides inclusively: if the video or image set contains multiple slides, frames, or numbered points, inspect the entire sequence from start to finish and include the complete information from EVERY slide without skipping middle slides, summarizing away details, or truncating the list.",
+    "3. Curated lists and visual screenshots ARE valuable knowledge: if the material shows or names specific items (such as YouTube video titles, channel names, books, tools, apps, courses, places, songs, exercises, or key takeaways shown in screenshots or on-screen text), extract that full list cleanly even if the speaker also asks viewers to comment/DM for links. Omit any 'comment for link' call-to-action from your notes and keep only the actual items and visible details.",
+    "4. Set isExtractableKnowledge to false ONLY if no concrete items, titles, steps, facts, or named resources appear in the audio, captions, or visuals (e.g., pure teaser/promo that only says 'comment below' without showing or naming the items, a login prompt, or empty caption).",
+    "5. Write permanent reference notes: do NOT mention 'Instagram', 'Reel', 'this video', or include URLs unless factually essential to the subject matter.",
+    "6. Organize sections logically for the topic (e.g., by slide/topic when extracting a slide deck, or Recommended Videos / Resources; Ingredients + Preparation + Tips; Exercises + Form Cues; Tools + Steps; Key Concepts + Examples).",
+    "7. Choose the single best matching categorySlug from this list:",
     categoryList,
   ].join("\n");
 }
@@ -253,7 +474,10 @@ function sleep(ms: number): Promise<void> {
 }
 
 export const processJob = internalAction({
-  args: { jobId: v.id("ingestionJobs") },
+  args: {
+    jobId: v.id("ingestionJobs"),
+    autoRetryAttempt: v.optional(v.number()),
+  },
   handler: async (ctx, args): Promise<void> => {
     const job = await ctx.runQuery(internal.ingestion.getJobInternal, {
       jobId: args.jobId,
@@ -275,7 +499,10 @@ export const processJob = internalAction({
       return;
     }
 
-    let categories = await ctx.runQuery(internal.categories.listInternal, {});
+    let categories = await ctx.runQuery(
+      internal.categories.listForUserInternal,
+      { userId: job.userId }
+    );
     if (categories.length === 0) {
       categories = await ctx.runMutation(
         internal.categories.ensureSeededInternal,
@@ -286,62 +513,110 @@ export const processJob = internalAction({
     const ai = new GoogleGenAI({ apiKey });
     const model = process.env.GEMINI_MODEL ?? DEFAULT_MODEL;
 
-    let uploadedGeminiFileName: string | null = null;
+    const uploadedGeminiFileNames: string[] = [];
 
     try {
       let rawJsonText: string | undefined;
       let extractionMethod: "video_upload" | "url_metadata";
 
-      if (job.storageId) {
+      const mediaList =
+        job.mediaItems && job.mediaItems.length > 0
+          ? job.mediaItems
+          : job.storageId
+            ? [
+                {
+                  storageId: job.storageId,
+                  mimeType: job.mimeType || "video/mp4",
+                },
+              ]
+            : [];
+
+      if (mediaList.length > 0) {
         extractionMethod = "video_upload";
+        const hasImagesOnly = mediaList.every((m) =>
+          m.mimeType.startsWith("image/")
+        );
+
         await ctx.runMutation(internal.ingestion.updateJobStatusInternal, {
           jobId: args.jobId,
           status: "processing",
-          statusMessage: "Uploading video to Gemini for multimodal analysis...",
+          statusMessage:
+            mediaList.length > 1
+              ? `Uploading ${mediaList.length} slides to Gemini for analysis...`
+              : hasImagesOnly
+                ? "Uploading slide image to Gemini for analysis..."
+                : "Uploading video to Gemini for multimodal analysis...",
         });
 
-        const blob = await ctx.storage.get(job.storageId);
-        if (!blob) {
-          await ctx.runMutation(internal.ingestion.updateJobStatusInternal, {
-            jobId: args.jobId,
-            status: "failed",
-            statusMessage: "Uploaded video missing",
-            errorMessage:
-              "Temporary video file could not be read from storage. Please upload it again.",
-          });
-          return;
-        }
-
-        const mimeType = job.mimeType || blob.type || "video/mp4";
-        const uploaded = await ai.files.upload({
-          file: blob,
-          config: { mimeType },
-        });
-
-        if (!uploaded.name) {
-          throw new Error("Gemini Files API did not return a file resource name.");
-        }
-        uploadedGeminiFileName = uploaded.name;
-
-        let activeFile = uploaded;
-        for (let attempt = 0; attempt < 45; attempt += 1) {
-          if (activeFile.state === FileState.ACTIVE) {
-            break;
+        const mediaParts: Part[] = [];
+        for (let index = 0; index < mediaList.length; index += 1) {
+          const item = mediaList[index];
+          const blob = await ctx.storage.get(item.storageId);
+          if (!blob) {
+            await ctx.runMutation(internal.ingestion.updateJobStatusInternal, {
+              jobId: args.jobId,
+              status: "failed",
+              statusMessage: "Uploaded media missing",
+              errorMessage:
+                "Temporary media file could not be read from storage. Please upload it again.",
+            });
+            return;
           }
-          if (activeFile.state === FileState.FAILED) {
+
+          const mimeType = item.mimeType || blob.type || "video/mp4";
+          const uploaded = await ai.files.upload({
+            file: blob,
+            config: { mimeType },
+          });
+
+          if (!uploaded.name) {
             throw new Error(
-              activeFile.error?.message ||
-                "Gemini failed to process the uploaded video file."
+              "Gemini Files API did not return a file resource name."
             );
           }
-          await sleep(2000);
-          activeFile = await ai.files.get({ name: uploadedGeminiFileName });
-        }
+          uploadedGeminiFileNames.push(uploaded.name);
 
-        if (activeFile.state !== FileState.ACTIVE || !activeFile.uri) {
-          throw new Error(
-            "Timed out waiting for Gemini to finish processing the uploaded video."
-          );
+          let activeFile = uploaded;
+          for (let attempt = 0; attempt < 45; attempt += 1) {
+            if (activeFile.state === FileState.ACTIVE) {
+              break;
+            }
+            if (activeFile.state === FileState.FAILED) {
+              throw new Error(
+                activeFile.error?.message ||
+                  "Gemini failed to process the uploaded media file."
+              );
+            }
+            await sleep(2000);
+            activeFile = await ai.files.get({ name: uploaded.name });
+          }
+
+          if (activeFile.state !== FileState.ACTIVE || !activeFile.uri) {
+            throw new Error(
+              "Timed out waiting for Gemini to finish processing the uploaded media."
+            );
+          }
+
+          if (mediaList.length > 1) {
+            mediaParts.push({ text: `Slide ${index + 1} of ${mediaList.length}:` });
+          }
+
+          const resolvedMime = activeFile.mimeType ?? mimeType;
+          const filePart: Part = {
+            fileData: {
+              fileUri: activeFile.uri,
+              mimeType: resolvedMime,
+            },
+          };
+
+          // Sample video at 3 fps (1.5 fps for huge files) so rapid slideshow cuts aren't skipped between 1s frames.
+          if (resolvedMime.startsWith("video/")) {
+            filePart.videoMetadata = {
+              fps: blob.size > 40 * 1024 * 1024 ? 1.5 : 3,
+            };
+          }
+
+          mediaParts.push(filePart);
         }
 
         await ctx.runMutation(internal.ingestion.updateJobStatusInternal, {
@@ -350,22 +625,17 @@ export const processJob = internalAction({
           statusMessage: "Extracting structured knowledge with Gemini...",
         });
 
-        const response = await ai.models.generateContent({
+        rawJsonText = await generateStructuredExtraction(
+          ai,
           model,
-          contents: createUserContent([
-            createPartFromUri(
-              activeFile.uri,
-              activeFile.mimeType ?? mimeType
+          createUserContent([
+            ...mediaParts,
+            buildExtractionPrompt(
+              categories,
+              hasImagesOnly ? "slides" : "video"
             ),
-            buildExtractionPrompt(categories, "video"),
-          ]),
-          config: {
-            responseMimeType: "application/json",
-            responseSchema: EXTRACTION_RESPONSE_SCHEMA,
-          },
-        });
-
-        rawJsonText = response.text;
+          ])
+        );
       } else if (job.sourceUrl) {
         extractionMethod = "url_metadata";
         await ctx.runMutation(internal.ingestion.updateJobStatusInternal, {
@@ -393,21 +663,16 @@ export const processJob = internalAction({
           statusMessage: "Extracting structured knowledge with Gemini...",
         });
 
-        const response = await ai.models.generateContent({
+        rawJsonText = await generateStructuredExtraction(
+          ai,
           model,
-          contents: [
+          [
             buildExtractionPrompt(categories, "metadata"),
             "",
             "Accessible content:",
             accessibleText,
-          ].join("\n"),
-          config: {
-            responseMimeType: "application/json",
-            responseSchema: EXTRACTION_RESPONSE_SCHEMA,
-          },
-        });
-
-        rawJsonText = response.text;
+          ].join("\n")
+        );
       } else {
         await ctx.runMutation(internal.ingestion.updateJobStatusInternal, {
           jobId: args.jobId,
@@ -465,11 +730,12 @@ export const processJob = internalAction({
         return;
       }
 
+      const targetCategoryKey = (parsed.categorySlug ?? "").trim().toLowerCase();
       const matchedCategory =
         categories.find(
           (cat) =>
-            cat.slug.toLowerCase() ===
-            (parsed.categorySlug ?? "").trim().toLowerCase()
+            cat.slug.toLowerCase() === targetCategoryKey ||
+            cat.name.toLowerCase() === targetCategoryKey
         ) ??
         categories.find((cat) => cat.slug === "Unsorted") ??
         categories[0];
@@ -481,6 +747,7 @@ export const processJob = internalAction({
       const knowledgeItemId = await ctx.runMutation(
         internal.knowledge.createVerifiedInternal,
         {
+          userId: job.userId,
           title: parsed.title.trim(),
           summary: parsed.summary.trim(),
           sections: validSections,
@@ -496,10 +763,26 @@ export const processJob = internalAction({
         knowledgeItemId,
       });
     } catch (error) {
-      const errorMessage =
-        error instanceof Error
-          ? error.message
-          : "Unexpected error during knowledge extraction.";
+      const attempt = args.autoRetryAttempt ?? 0;
+      if (isTransientGeminiError(error) && attempt < MAX_AUTO_RETRIES) {
+        await ctx.runMutation(internal.ingestion.updateJobStatusInternal, {
+          jobId: args.jobId,
+          status: "pending",
+          statusMessage: `AI models are busy — retrying automatically (${attempt + 1}/${MAX_AUTO_RETRIES})...`,
+          errorMessage: undefined,
+        });
+        await ctx.scheduler.runAfter(
+          AUTO_RETRY_DELAY_MS,
+          internal.extract.processJob,
+          {
+            jobId: args.jobId,
+            autoRetryAttempt: attempt + 1,
+          }
+        );
+        return;
+      }
+
+      const errorMessage = formatExtractionError(error);
       await ctx.runMutation(internal.ingestion.updateJobStatusInternal, {
         jobId: args.jobId,
         status: "failed",
@@ -507,11 +790,11 @@ export const processJob = internalAction({
         errorMessage,
       });
     } finally {
-      if (uploadedGeminiFileName) {
+      for (const fileName of uploadedGeminiFileNames) {
         try {
-          await ai.files.delete({ name: uploadedGeminiFileName });
+          await ai.files.delete({ name: fileName });
         } catch {
-          // Best-effort cleanup of Gemini temporary file.
+          // Best-effort cleanup of Gemini temporary files.
         }
       }
     }
