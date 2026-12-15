@@ -1,8 +1,11 @@
 import React, { useEffect, useState } from "react";
 import {
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   TextInput,
@@ -177,8 +180,42 @@ function KnowledgeDetailModalContent({
     );
   };
 
+  const handleShareNote = async () => {
+    const sectionsText = item.sections
+      .map((section) => {
+        const bullets = section.items.map((entry) => `• ${entry}`).join("\n");
+        return `${section.heading}\n${bullets}`;
+      })
+      .join("\n\n");
+
+    const tagsLine =
+      item.tags.length > 0
+        ? `\n\n${item.tags.map((tag) => `#${tag}`).join(" ")}`
+        : "";
+
+    const formatted = `${item.title}\n${item.categoryEmoji} ${item.categoryName}\n\n${item.summary}\n\n${sectionsText}${tagsLine}`;
+
+    try {
+      await Share.share({
+        title: item.title,
+        message: formatted,
+      });
+    } catch (error) {
+      showAlert(
+        "Could not share note",
+        error instanceof Error ? error.message : "Please try again.",
+        undefined,
+        { tone: "warning" }
+      );
+    }
+  };
+
   return (
     <SafeAreaView style={styles.safeArea}>
+      <KeyboardAvoidingView
+        style={styles.safeArea}
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
+      >
         <View style={styles.header}>
           <Pressable onPress={onClose} style={styles.headerButton}>
             <Text style={styles.headerButtonText}>Close</Text>
@@ -211,6 +248,12 @@ function KnowledgeDetailModalContent({
               </>
             ) : (
               <>
+                <Pressable
+                  onPress={handleShareNote}
+                  style={styles.headerButton}
+                >
+                  <Text style={styles.headerButtonText}>Share</Text>
+                </Pressable>
                 <Pressable
                   onPress={() => setIsEditing(true)}
                   style={styles.headerButton}
@@ -301,8 +344,12 @@ function KnowledgeDetailModalContent({
             </View>
           ) : (
             <>
-              <Text style={styles.title}>{item.title}</Text>
-              <Text style={styles.summary}>{item.summary}</Text>
+              <Text selectable style={styles.title}>
+                {item.title}
+              </Text>
+              <Text selectable style={styles.summary}>
+                {item.summary}
+              </Text>
 
               {item.tags.length > 0 ? (
                 <View style={styles.tagsRow}>
@@ -325,7 +372,9 @@ function KnowledgeDetailModalContent({
                   {section.items.map((bullet, bIdx) => (
                     <View key={bIdx} style={styles.bulletRow}>
                       <Text style={styles.bulletDot}>•</Text>
-                      <Text style={styles.bulletText}>{bullet}</Text>
+                      <Text selectable style={styles.bulletText}>
+                        {bullet}
+                      </Text>
                     </View>
                   ))}
                 </View>
@@ -333,7 +382,8 @@ function KnowledgeDetailModalContent({
             ))}
           </View>
         </ScrollView>
-      </SafeAreaView>
+      </KeyboardAvoidingView>
+    </SafeAreaView>
   );
 }
 

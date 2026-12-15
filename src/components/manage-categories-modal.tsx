@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from "react";
 import {
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -205,6 +207,10 @@ function ManageCategoriesModalContent({
 
   return (
     <SafeAreaView style={styles.safeArea}>
+      <KeyboardAvoidingView
+        style={styles.safeArea}
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
+      >
         <View style={styles.header}>
           <Text style={styles.headerTitle}>Manage categories</Text>
           <Pressable onPress={onClose} style={styles.closeButton}>
@@ -417,7 +423,8 @@ function ManageCategoriesModalContent({
             </View>
           </View>
         </ScrollView>
-      </SafeAreaView>
+      </KeyboardAvoidingView>
+    </SafeAreaView>
   );
 }
 

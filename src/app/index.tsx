@@ -938,6 +938,7 @@ function HomeScreenAuthenticated() {
                 {categories.length > 0
                   ? categories.map((category) => {
                       const isSelected = selectedCategoryId === category._id;
+                      const count = itemCountsByCategory[category._id] ?? 0;
 
                       return (
                         <Pressable
@@ -952,9 +953,28 @@ function HomeScreenAuthenticated() {
                             );
                           }}
                         >
-                          <Text style={styles.categoryEmoji}>
-                            {category.emoji}
-                          </Text>
+                          <View style={styles.categoryCardTop}>
+                            <Text style={styles.categoryEmoji}>
+                              {category.emoji}
+                            </Text>
+                            {count > 0 ? (
+                              <View
+                                style={[
+                                  styles.categoryCountPill,
+                                  isSelected && styles.categoryCountPillSelected,
+                                ]}
+                              >
+                                <Text
+                                  style={[
+                                    styles.categoryCountText,
+                                    isSelected && styles.categoryCountTextSelected,
+                                  ]}
+                                >
+                                  {count}
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
 
                           <Text style={styles.categoryTitle}>
                             {category.name}
@@ -1485,9 +1505,39 @@ const styles = StyleSheet.create({
     backgroundColor: "#E8EDE4",
   },
 
+  categoryCardTop: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    marginBottom: 13,
+  },
+
   categoryEmoji: {
     fontSize: 23,
-    marginBottom: 13,
+  },
+
+  categoryCountPill: {
+    backgroundColor: "#E3E7DF",
+    borderRadius: 999,
+    minWidth: 24,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  categoryCountPillSelected: {
+    backgroundColor: "#354A34",
+  },
+
+  categoryCountText: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: "#354A34",
+  },
+
+  categoryCountTextSelected: {
+    color: "#FFFFFF",
   },
 
   categoryTitle: {
